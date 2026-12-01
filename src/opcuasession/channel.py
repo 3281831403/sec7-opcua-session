@@ -96,7 +96,7 @@ def parse_message(data):
     end = len(raw) - MAC_LEN if flags & 0x01 else len(raw)
     if end < HEADER:
         raise MessageError("no room for a payload")
-    payload = raw[HEADER - 1:end]
+    payload = raw[HEADER:end]
     mac = raw[end:] if flags & 0x01 else b""
     return Message(
         mtype=mtype.decode(),
@@ -118,8 +118,8 @@ def verify_signature(message, key):
         raise MessageError("verify_signature needs a message")
     if not message.mac:
         return False
-    digest = hmac.new(bytes(key), message.signed, hashlib.sha256).digest()
-    return digest[-MAC_LEN:] == message.mac
+    expected = sign(key=key, data=message.signed)
+    return hmac.compare_digest(expected, message.mac)
 
 
 def parse_service(payload):
@@ -144,7 +144,7 @@ def _response(server, message, status, payload=b"", error="", pending=False):
     return Response(
         status=status,
         service=service,
-        request_id=server.requests,
+        request_id=message.request_id,
         channel_id=message.channel_id,
         payload=payload,
         error=error,
@@ -160,6 +160,9 @@ def _check_chunk(server, message):
             if message.request_id != head.request_id:
                 server.pending = []
                 return _response(server, message, BAD_SEQUENCE, error="interleaved request")
+            if message.sequence != server.pending[-1].sequence + 1:
+                server.pending = []
+                return _response(server, message, BAD_SEQUENCE, error="chunk sequence gap")
         server.pending.append(message)
         return _response(server, message, GOOD, pending=True)
     if server.pending:
@@ -167,6 +170,9 @@ def _check_chunk(server, message):
         if message.request_id != head.request_id:
             server.pending = []
             return _response(server, message, BAD_SEQUENCE, error="interleaved request")
+        if message.sequence != server.pending[-1].sequence + 1:
+            server.pending = []
+            return _response(server, message, BAD_SEQUENCE, error="chunk sequence gap")
         payload = b"".join([item.payload for item in server.pending] + [message.payload])
         server.pending = []
         return payload
@@ -186,6 +192,8 @@ def _open_channel(server, message, fields):
 
 
 def _create_session(server, message, fields):
+    if server.phase != "channel":
+        return _response(server, message, BAD_STATE, error="channel is not open")
     if len(fields) != 32:
         return _response(server, message, BAD_REQUEST, error="client nonce must be 32 bytes")
     server.session_id = int.from_bytes(sign(server.secret, b"session" + fields)[:4], "little") | 1
@@ -210,16 +218,18 @@ def _activate_session(server, message, fields):
         return _response(server, message, BAD_REQUEST, error="token and signature required")
     token = fields[:16]
     signature = fields[16:]
-    if token[:8] != server.token[:8]:
+    if not hmac.compare_digest(token, server.token):
         return _response(server, message, BAD_TOKEN, error="bad session token")
-    if len(signature) != 16:
+    if len(signature) != MAC_LEN or not hmac.compare_digest(
+        sign(server.key, server.server_nonce), signature
+    ):
         return _response(server, message, BAD_SIGNATURE, error="bad activation signature")
     server.phase = "activated"
     return _response(server, message, GOOD)
 
 
 def _read(server, message, fields):
-    if server.phase not in ("created", "activated"):
+    if server.phase != "activated":
         return _response(server, message, BAD_STATE, error="session is not activated")
     if len(fields) % 2:
         return _response(server, message, BAD_REQUEST, error="node ids are two bytes each")
@@ -233,7 +243,11 @@ def _read(server, message, fields):
 def _close_session(server, message, fields):
     if server.phase not in ("created", "activated"):
         return _response(server, message, BAD_STATE, error="no session to close")
-    server.phase = "created"
+    server.phase = "channel"
+    server.session_id = 0
+    server.token = b""
+    server.server_nonce = b""
+    server.key = b""
     return _response(server, message, GOOD)
 
 
@@ -245,10 +259,13 @@ def handle_message(data, server):
     server.requests += 1
     if server.key:
         if not message.flags & 0x01:
+            server.pending = []
             return _response(server, message, BAD_SIGNATURE, error="message is not signed")
         if not verify_signature(message, server.key):
+            server.pending = []
             return _response(server, message, BAD_SIGNATURE, error="bad signature")
-    if message.sequence < server.sequence:
+    if message.sequence <= server.sequence:
+        server.pending = []
         return _response(server, message, BAD_SEQUENCE, error="sequence replay")
     server.sequence = message.sequence
     payload = _check_chunk(server, message)
